@@ -1,0 +1,11 @@
+**/bin/
+**/obj/
+**/custom_publish*/
+**/publish/
+*.user
+*.suo
+.vs/
+
+# Сторонний пример (только справка), без бинарников
+SecretSearch/Пример/**/*.dll
+SecretSearch/Пример/**/*.exe
