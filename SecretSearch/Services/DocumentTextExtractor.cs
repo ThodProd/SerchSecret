@@ -1,5 +1,6 @@
 using System.Collections;
 using System.IO;
+using System.IO.Compression;
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -687,120 +688,254 @@ public static class DocumentTextExtractor
         return list.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
     }
 
-    /// <summary>
-    /// Полное извлечение текста для предпросмотра (в т.ч. .doc через Word COM при необходимости, записи из архива).
-    /// </summary>
-    public static bool TryExtractForPreview(FoundFileEntry entry, out string fullText, out string? error)
-    {
-        fullText = "";
-        error = null;
-
-        if (entry.IsInArchive)
-        {
-            if (string.IsNullOrWhiteSpace(entry.ArchivePath) || string.IsNullOrWhiteSpace(entry.InnerPath))
-            {
-                error = "Нет данных архива для предпросмотра.";
-                return false;
-            }
-
-            return TryExtractFromArchiveEntry(entry.ArchivePath!, entry.InnerPath!, entry.Extension, out fullText, out error);
-        }
-
-        var ext = Path.GetExtension(entry.FilePath).ToLowerInvariant();
-        if (ext == ".doc")
-            return TryExtractDocForPreview(entry.FilePath, out fullText, out error);
-
-        return TryExtract(entry.FilePath, out fullText, out _, out error);
-    }
+    private static bool IsPreviewReaderExtension(string ext) =>
+        ext is ".txt" or ".log" or ".csv" or ".xml" or ".json" or ".md"
+            or ".docx" or ".docm" or ".dotx" or ".dotm";
 
     /// <summary>
-    /// Предпросмотр .doc: сначала Word (полный текст без «иероглифов»), иначе быстрая эвристика.
-    /// Не читает весь файл в память до попытки Word.
+    /// Предпросмотр .doc: LibreOffice → Word COM (таймаут) → эвристика по байтам (не ReadAllText).
     /// </summary>
-    public static bool TryExtractDocForPreview(string path, out string fullText, out string? error)
+    private static async Task<(string fullText, string? error)> ReadDocPreviewAsync(string path, CancellationToken cancellationToken)
     {
-        fullText = "";
-        error = null;
         try
         {
-            var fi = new FileInfo(path);
-            if (!fi.Exists || fi.Length > MaxBytes)
-                return false;
+            var lo = await DocumentPreviewReader.TryReadDocViaLibreOfficeAsync(path, cancellationToken).ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(lo))
+                return (lo, null);
 
-            if (TryExtractDocViaWordCom(path, out var com, out _, out var comErr) && !string.IsNullOrWhiteSpace(com))
+            var wordTask = Task.Run(() =>
             {
-                fullText = com;
-                return true;
+                var ok = TryExtractDocViaWordCom(path, out var full, out _, out _);
+                return ok ? full : "";
+            }, cancellationToken);
+
+            var delayTask = Task.Delay(10_000, cancellationToken);
+            var finished = await Task.WhenAny(wordTask, delayTask).ConfigureAwait(false);
+            if (finished == delayTask)
+                return ("", "Файл слишком долго обрабатывается.");
+
+            string fromWord;
+            try
+            {
+                fromWord = await wordTask.ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                return ("", $"Не удалось прочитать .doc: {ex.Message}");
             }
 
-            error = comErr;
-            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, ShareRead);
-            using var ms = new MemoryStream();
-            fs.CopyTo(ms);
-            var bytes = ms.ToArray();
-            var h = ExtractLegacyDocText(bytes).Replace('\0', ' ');
-            if (h.Length <= 32)
-                return false;
-            fullText = h;
-            return true;
+            if (!string.IsNullOrWhiteSpace(fromWord))
+                return (fromWord, null);
+
+            try
+            {
+                await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, ShareRead);
+                using var ms = new MemoryStream();
+                await fs.CopyToAsync(ms, cancellationToken).ConfigureAwait(false);
+                var h = ExtractLegacyDocText(ms.ToArray()).Replace('\0', ' ');
+                if (h.Length > 32)
+                    return (h, null);
+            }
+            catch
+            {
+                // ignore
+            }
+
+            return ("", "Не удалось прочитать .doc (LibreOffice / Word недоступны или файл повреждён).");
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
-            error = ex.Message;
-            return false;
+            return ("", $"Ошибка чтения .doc: {ex.Message}");
         }
     }
 
-    private static bool TryExtractFromArchiveEntry(
-        string archivePath,
-        string innerPath,
-        string extension,
-        out string fullText,
-        out string? error)
+    private static void TryDeletePreviewTemp(string tempFile, string tempRoot)
     {
-        fullText = "";
-        error = null;
-        var tmpRoot = Path.Combine(Path.GetTempPath(), "SecretSearch_preview_" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(tmpRoot);
-        var tempFileName = Path.Combine(tmpRoot, Guid.NewGuid().ToString("N") + extension);
+        try
+        {
+            if (!string.IsNullOrEmpty(tempFile) && File.Exists(tempFile))
+                File.Delete(tempFile);
+        }
+        catch { /* ignore */ }
 
         try
         {
-            using var archive = ArchiveFactory.OpenArchive(archivePath);
-            var norm = innerPath.Replace('\\', '/');
+            if (!string.IsNullOrEmpty(tempRoot) && Directory.Exists(tempRoot))
+                Directory.Delete(tempRoot, true);
+        }
+        catch { /* ignore */ }
+    }
+
+    private static bool TryUnpackArchiveEntryToTemp(string archivePath, string innerPath, string extension, out string tempFile, out string tempRoot)
+    {
+        tempFile = "";
+        tempRoot = Path.Combine(Path.GetTempPath(), "SecretSearch_preview_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(tempRoot);
+            tempFile = Path.Combine(tempRoot, Guid.NewGuid().ToString("N") + extension);
+
+            var norm = ArchivePathUtil.NormalizeInnerPath(innerPath.Replace('\\', '/'));
+
+            if (Path.GetExtension(archivePath).Equals(".zip", StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    using var fsZip = new FileStream(archivePath, FileMode.Open, FileAccess.Read, ShareRead);
+                    using var zip = new ZipArchive(fsZip, ZipArchiveMode.Read, leaveOpen: false);
+                    foreach (var ent in zip.Entries)
+                    {
+                        if (string.IsNullOrEmpty(ent.Name))
+                            continue;
+                        if (ent.FullName.EndsWith('/') || ent.FullName.EndsWith('\\'))
+                            continue;
+                        var key = ArchivePathUtil.NormalizeInnerPath(ent.FullName);
+                        if (!string.Equals(key, norm, StringComparison.OrdinalIgnoreCase))
+                            continue;
+
+                        using (var es = ent.Open())
+                        using (var outFs = File.Create(tempFile))
+                        {
+                            es.CopyTo(outFs);
+                        }
+
+                        return true;
+                    }
+                }
+                catch
+                {
+                    /* SharpCompress ниже */
+                }
+            }
+
+            using var fs = new FileStream(archivePath, FileMode.Open, FileAccess.Read, ShareRead);
+            using var archive = ArchiveFactory.OpenArchive(fs);
 
             foreach (var archEntry in archive.Entries)
             {
                 if (archEntry.IsDirectory)
                     continue;
-                var key = (archEntry.Key ?? "").Replace('\\', '/');
+                var key = ArchivePathUtil.NormalizeInnerPath(archEntry.Key ?? "");
                 if (!string.Equals(key, norm, StringComparison.OrdinalIgnoreCase))
                     continue;
 
                 using (var entryStream = archEntry.OpenEntryStream())
-                using (var outFs = File.Create(tempFileName))
+                using (var outFs = File.Create(tempFile))
                 {
                     entryStream.CopyTo(outFs);
                 }
 
-                if (string.Equals(extension, ".doc", StringComparison.OrdinalIgnoreCase))
-                    return TryExtractDocForPreview(tempFileName, out fullText, out error);
-
-                return TryExtract(tempFileName, out fullText, out _, out error);
+                return true;
             }
 
-            error = "Запись в архиве не найдена.";
+            TryDeletePreviewTemp(tempFile, tempRoot);
+            tempFile = "";
+            tempRoot = "";
             return false;
+        }
+        catch
+        {
+            TryDeletePreviewTemp(tempFile, tempRoot);
+            tempFile = "";
+            tempRoot = "";
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Предпросмотр: .txt/.doc/.docx через LibreOffice/NPOI/OpenXML; остальные типы — существующий парсер.
+    /// </summary>
+    public static async Task<(string fullText, string? error)> TryExtractForPreviewAsync(
+        FoundFileEntry entry,
+        CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            if (entry.IsInArchive)
+            {
+                if (string.IsNullOrWhiteSpace(entry.ArchivePath) || string.IsNullOrWhiteSpace(entry.InnerPath))
+                    return ("", "Нет данных архива для предпросмотра.");
+
+                if (!TryUnpackArchiveEntryToTemp(entry.ArchivePath!, entry.InnerPath!, entry.Extension, out var tempFile, out var tempRoot))
+                    return ("", "Запись в архиве не найдена.");
+
+                try
+                {
+                    var ext = entry.Extension.ToLowerInvariant();
+                    if (string.Equals(ext, ".doc", StringComparison.OrdinalIgnoreCase))
+                        return await ReadDocPreviewAsync(tempFile, cancellationToken).ConfigureAwait(false);
+
+                    if (IsPreviewReaderExtension(ext))
+                    {
+                        var pr = await DocumentPreviewReader.GetPreviewAsync(tempFile, cancellationToken).ConfigureAwait(false);
+                        return string.IsNullOrEmpty(pr.Error) ? (pr.Text, null) : ("", pr.Error);
+                    }
+
+                    return await Task.Run(() =>
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        if (!TryExtract(tempFile, out var full, out _, out var err) || string.IsNullOrEmpty(full))
+                            return ("", err ?? "Не удалось извлечь текст.");
+                        return (full, err);
+                    }, cancellationToken).ConfigureAwait(false);
+                }
+                finally
+                {
+                    TryDeletePreviewTemp(tempFile, tempRoot);
+                }
+            }
+
+            var path = entry.FilePath;
+            var ext2 = Path.GetExtension(path).ToLowerInvariant();
+            if (string.Equals(ext2, ".doc", StringComparison.OrdinalIgnoreCase))
+                return await ReadDocPreviewAsync(path, cancellationToken).ConfigureAwait(false);
+
+            if (IsPreviewReaderExtension(ext2))
+            {
+                var pr = await DocumentPreviewReader.GetPreviewAsync(path, cancellationToken).ConfigureAwait(false);
+                return string.IsNullOrEmpty(pr.Error) ? (pr.Text, null) : ("", pr.Error);
+            }
+
+            return await Task.Run(() =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!TryExtract(path, out var full, out _, out var err) || string.IsNullOrEmpty(full))
+                    return ("", err ?? "Не удалось извлечь текст.");
+                return (full, err);
+            }, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return ("", $"Ошибка предпросмотра: {ex.Message}");
+        }
+    }
+
+    /// <summary>Синхронная оболочка (выполняется в пуле потоков; не вызывать с UI при возможности).</summary>
+    public static bool TryExtractForPreview(FoundFileEntry entry, out string fullText, out string? error)
+    {
+        fullText = "";
+        error = null;
+        try
+        {
+            var pair = Task.Run(() => TryExtractForPreviewAsync(entry, CancellationToken.None).GetAwaiter().GetResult())
+                .GetAwaiter()
+                .GetResult();
+            fullText = pair.fullText;
+            error = pair.error;
+            return string.IsNullOrEmpty(error) && !string.IsNullOrEmpty(fullText);
         }
         catch (Exception ex)
         {
             error = ex.Message;
             return false;
-        }
-        finally
-        {
-            try { File.Delete(tempFileName); } catch { /* ignore */ }
-            try { Directory.Delete(tmpRoot, true); } catch { /* ignore */ }
         }
     }
 

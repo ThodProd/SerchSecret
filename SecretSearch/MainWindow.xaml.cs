@@ -5,6 +5,7 @@ using System.IO;
 using Microsoft.Win32;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Threading;
@@ -39,6 +40,11 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _previewDebounceTimer;
     private FoundFileEntry? _previewPendingRow;
 
+    /// <summary>Задержка перед возвратом фокуса в таблицу — после layout/прокрутки предпросмотра фокус не «отскакивает» на скролл.</summary>
+    private const int PreviewFocusRestoreDelayMs = 120;
+
+    private DispatcherTimer? _previewFocusRestoreTimer;
+
     public MainWindow()
     {
         InitializeComponent();
@@ -56,6 +62,10 @@ public partial class MainWindow : Window
                 return;
             _ = LoadPreviewDebouncedAsync(row);
         };
+
+        PreviewBox.Loaded += (_, _) => DisablePreviewScrollFocus();
+
+        Closed += (_, _) => _previewFocusRestoreTimer?.Stop();
     }
 
     private void OnLoaded(object sender, RoutedEventArgs e)
@@ -455,6 +465,7 @@ public partial class MainWindow : Window
             _previewPendingRow = null;
             SetPreviewLoading(false);
             PreviewBox.Document = new FlowDocument();
+            RestoreFocusToResultsGrid();
             return;
         }
 
@@ -470,6 +481,7 @@ public partial class MainWindow : Window
             string.Equals(row.Extension, ".doc", StringComparison.OrdinalIgnoreCase) ? 700 : 320);
         PreviewBox.Document = new FlowDocument();
         SetPreviewLoading(true);
+        RestoreFocusToResultsGrid();
         _previewDebounceTimer.Start();
     }
 
@@ -500,6 +512,7 @@ public partial class MainWindow : Window
                     if (!ReferenceEquals(ResultGrid.SelectedItem, row)) return;
                     PreviewBox.Document = new FlowDocument(new Paragraph(new Run(msg)));
                     SetPreviewLoading(false);
+                    RestoreFocusToResultsGrid();
                 });
                 return;
             }
@@ -514,17 +527,13 @@ public partial class MainWindow : Window
                     if (!ReferenceEquals(ResultGrid.SelectedItem, row)) return;
                     PreviewBox.Document = new FlowDocument(new Paragraph(new Run(msg)));
                     SetPreviewLoading(false);
+                    RestoreFocusToResultsGrid();
                 });
                 return;
             }
 
-            string full = "";
-            string? err = null;
-            await Task.Run(() =>
-            {
-                token.ThrowIfCancellationRequested();
-                DocumentTextExtractor.TryExtractForPreview(row, out full, out err);
-            }, token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            var (full, err) = await DocumentTextExtractor.TryExtractForPreviewAsync(row, token).ConfigureAwait(false);
 
             if (token.IsCancellationRequested)
                 return;
@@ -540,6 +549,7 @@ public partial class MainWindow : Window
                 {
                     PreviewBox.Document = new FlowDocument(new Paragraph(new Run(
                         string.IsNullOrEmpty(err) ? "Не удалось извлечь текст для предпросмотра." : err)));
+                    RestoreFocusToResultsGrid();
                     return;
                 }
 
@@ -552,7 +562,10 @@ public partial class MainWindow : Window
             await Dispatcher.InvokeAsync(() =>
             {
                 if (ReferenceEquals(ResultGrid.SelectedItem, row))
+                {
                     SetPreviewLoading(false);
+                    RestoreFocusToResultsGrid();
+                }
             });
         }
         catch (Exception ex)
@@ -563,6 +576,7 @@ public partial class MainWindow : Window
                     return;
                 SetPreviewLoading(false);
                 PreviewBox.Document = new FlowDocument(new Paragraph(new Run(ex.Message)));
+                RestoreFocusToResultsGrid();
             });
         }
         finally
@@ -578,7 +592,156 @@ public partial class MainWindow : Window
             row.KeywordsMatched.ToList(),
             out _);
         PreviewBox.Document = doc;
-        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, (Action)ScrollPreviewToFirstHighlight);
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
+        {
+            DisablePreviewScrollFocus();
+            ScrollPreviewToFirstHighlight();
+        });
+        RestoreFocusToResultsGrid();
+    }
+
+    private void PreviewHost_GotKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
+    {
+        if (e.NewFocus is not DependencyObject newFocus)
+            return;
+        if (PreviewHostGrid == null || !IsDescendantOf(PreviewHostGrid, newFocus))
+            return;
+
+        RestoreFocusToResultsGrid();
+    }
+
+    /// <summary>Внутренности предпросмотра (ScrollViewer, полосы прокрутки) не участвуют в фокусе — стрелки остаются у таблицы.</summary>
+    private void DisablePreviewScrollFocus()
+    {
+        try
+        {
+            static void Walk(DependencyObject o, int depth)
+            {
+                if (depth > 64)
+                    return;
+                switch (o)
+                {
+                    case ScrollViewer sv:
+                        sv.Focusable = false;
+                        sv.IsTabStop = false;
+                        break;
+                    case ScrollBar sb:
+                        sb.Focusable = false;
+                        sb.IsTabStop = false;
+                        break;
+                    case RepeatButton rb:
+                        rb.Focusable = false;
+                        rb.IsTabStop = false;
+                        break;
+                    case Thumb th:
+                        th.Focusable = false;
+                        th.IsTabStop = false;
+                        break;
+                }
+
+                var n = VisualTreeHelper.GetChildrenCount(o);
+                for (var i = 0; i < n; i++)
+                    Walk(VisualTreeHelper.GetChild(o, i), depth + 1);
+            }
+
+            Walk(PreviewBox, 0);
+        }
+        catch
+        {
+            // ignore
+        }
+    }
+
+    private static bool IsDescendantOf(DependencyObject ancestor, DependencyObject? node)
+    {
+        for (var cur = node; cur != null; cur = VisualTreeHelper.GetParent(cur))
+        {
+            if (ReferenceEquals(cur, ancestor))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>Клавиатурный фокус на выделенной строке результатов (не только на DataGrid).</summary>
+    private void FocusSelectedResultRow()
+    {
+        try
+        {
+            if (!IsLoaded || ResultGrid.Items.Count == 0)
+                return;
+
+            if (ResultGrid.SelectedItem != null)
+                ResultGrid.ScrollIntoView(ResultGrid.SelectedItem);
+
+            ResultGrid.UpdateLayout();
+
+            if (ResultGrid.SelectedItem != null &&
+                ResultGrid.ItemContainerGenerator.ContainerFromItem(ResultGrid.SelectedItem) is DataGridRow dgr &&
+                !dgr.IsNewItem)
+            {
+                dgr.Focusable = true;
+                if (!dgr.Focus())
+                    Keyboard.Focus(dgr);
+            }
+            else
+            {
+                if (!ResultGrid.Focus())
+                    Keyboard.Focus(ResultGrid);
+            }
+
+            // Повтор после текущего кадра — если шаблон/скролл ещё перехватили фокус.
+            Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, () =>
+            {
+                try
+                {
+                    if (!IsLoaded || ResultGrid.Items.Count == 0)
+                        return;
+                    if (ResultGrid.SelectedItem is not FoundFileEntry)
+                        return;
+                    if (ResultGrid.ItemContainerGenerator.ContainerFromItem(ResultGrid.SelectedItem) is DataGridRow row &&
+                        !row.IsNewItem)
+                    {
+                        row.Focusable = true;
+                        if (!row.Focus())
+                            Keyboard.Focus(row);
+                    }
+                    else
+                    {
+                        if (!ResultGrid.Focus())
+                            Keyboard.Focus(ResultGrid);
+                    }
+                }
+                catch
+                {
+                    // ignore
+                }
+            });
+        }
+        catch
+        {
+            // ignore
+        }
+    }
+
+    /// <summary>Отложенный возврат фокуса (debounce): один срабатываний после серии обновлений предпросмотра.</summary>
+    private void RestoreFocusToResultsGrid()
+    {
+        if (_previewFocusRestoreTimer == null)
+        {
+            _previewFocusRestoreTimer = new DispatcherTimer(DispatcherPriority.Background)
+            {
+                Interval = TimeSpan.FromMilliseconds(PreviewFocusRestoreDelayMs)
+            };
+            _previewFocusRestoreTimer.Tick += (_, _) =>
+            {
+                _previewFocusRestoreTimer.Stop();
+                FocusSelectedResultRow();
+            };
+        }
+
+        _previewFocusRestoreTimer.Stop();
+        _previewFocusRestoreTimer.Start();
     }
 
     private void ScrollPreviewToFirstHighlight()
@@ -599,9 +762,7 @@ public partial class MainWindow : Window
                         continue;
 
                     var tp = run.ContentStart;
-                    PreviewBox.Focus();
-                    PreviewBox.CaretPosition = tp;
-
+                    // Не трогаем CaretPosition — иначе RichTextBox забирает фокус у списка результатов.
                     var rect = tp.GetCharacterRect(LogicalDirection.Forward);
                     if (rect.IsEmpty)
                         rect = tp.GetCharacterRect(LogicalDirection.Backward);
@@ -620,6 +781,10 @@ public partial class MainWindow : Window
         catch
         {
             // ignore
+        }
+        finally
+        {
+            RestoreFocusToResultsGrid();
         }
     }
 
@@ -756,7 +921,7 @@ public partial class MainWindow : Window
                     try
                     {
                         if (File.Exists(row.FilePath))
-                            SecureDeleteHelper.OverwriteAndDelete(row.FilePath);
+                            SecureDelete.DeleteFile(row.FilePath);
                     }
                     catch (Exception ex)
                     {

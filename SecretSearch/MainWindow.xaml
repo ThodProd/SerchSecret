@@ -7,7 +7,7 @@
         Title="СканСекретки | v 1.0 | Создатель: Спиркин В.А."
         Height="640" Width="1180"
         MinHeight="520" MinWidth="980"
-        Icon="pack://application:,,,/app_icon.png"
+        Icon="pack://application:,,,/app_icon.ico"
         Background="{StaticResource Bg}">
     <DockPanel LastChildFill="True">
         <Menu DockPanel.Dock="Top" Background="#FFFFFF" Foreground="#111827">
@@ -92,8 +92,8 @@
 
                     <Separator Margin="0,12,0,8" Background="#E5E7EB"/>
                     <CheckBox x:Name="ChkCheckArchives" Content="Проверка архивов (ZIP/RAR)" />
-                    <CheckBox x:Name="ChkDst" Content=".dst (только вывод)" Margin="0,4,0,0"/>
-                    <CheckBox x:Name="ChkCer" Content=".cer (только вывод, по шаблону)" Margin="0,4,0,0"/>
+                    <CheckBox x:Name="ChkDst" Content=".dst" Margin="0,4,0,0"/>
+                    <CheckBox x:Name="ChkCer" Content=".cer" Margin="0,4,0,0"/>
 
                     <TextBlock Text="Шаблоны слов" FontWeight="SemiBold" FontSize="15" Margin="0,16,0,6"/>
                     <CheckBox x:Name="ChkPresetDsp" Content="ДСП"/>
@@ -199,8 +199,10 @@
                     <RowDefinition Height="*"/>
                 </Grid.RowDefinitions>
                 <TextBlock Text="Предпросмотр" FontSize="16" FontWeight="SemiBold" Foreground="#111827" Margin="0,0,0,8"/>
-                <Grid Grid.Row="1">
+                <Grid x:Name="PreviewHostGrid" Grid.Row="1"
+                      GotKeyboardFocus="PreviewHost_GotKeyboardFocus">
                     <RichTextBox x:Name="PreviewBox"
+                                 Focusable="False"
                                  IsReadOnly="True"
                                  IsDocumentEnabled="True"
                                  VerticalScrollBarVisibility="Auto"
@@ -209,12 +211,16 @@
                                  Foreground="#000000"
                                  BorderBrush="#D1D5DB"
                                  FontFamily="Segoe UI"
-                                 FontSize="13"/>
-                    <Border x:Name="PreviewLoadingOverlay" Background="#E8FFFFFF" Visibility="Collapsed">
-                        <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
-                            <ProgressBar x:Name="PreviewLoadBar" Width="200" Height="10" IsIndeterminate="True"/>
+                                 FontSize="13"
+                                 IsTabStop="False"/>
+                    <Border x:Name="PreviewLoadingOverlay" Background="#E8FFFFFF" Visibility="Collapsed"
+                            Focusable="False">
+                        <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" Focusable="False">
+                            <ProgressBar x:Name="PreviewLoadBar" Width="200" Height="10" IsIndeterminate="True"
+                                         Focusable="False"/>
                             <TextBlock Text="Чтение и расшифровка документа…" Margin="0,12,0,0"
-                                       HorizontalAlignment="Center" Foreground="#374151" FontSize="13"/>
+                                       HorizontalAlignment="Center" Foreground="#374151" FontSize="13"
+                                       Focusable="False"/>
                         </StackPanel>
                     </Border>
                 </Grid>

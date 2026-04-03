@@ -9,6 +9,8 @@ public partial class App : Application
 {
     static App()
     {
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+
         // До OnStartup: ловим фоновые/ранние необработанные исключения.
         AppDomain.CurrentDomain.UnhandledException += OnDomainUnhandledExceptionStatic;
         TaskScheduler.UnobservedTaskException += OnUnobservedTaskExceptionStatic;
