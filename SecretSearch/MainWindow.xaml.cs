@@ -40,11 +40,6 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _previewDebounceTimer;
     private FoundFileEntry? _previewPendingRow;
 
-    /// <summary>Задержка перед возвратом фокуса в таблицу — после layout/прокрутки предпросмотра фокус не «отскакивает» на скролл.</summary>
-    private const int PreviewFocusRestoreDelayMs = 120;
-
-    private DispatcherTimer? _previewFocusRestoreTimer;
-
     public MainWindow()
     {
         InitializeComponent();
@@ -64,8 +59,6 @@ public partial class MainWindow : Window
         };
 
         PreviewBox.Loaded += (_, _) => DisablePreviewScrollFocus();
-
-        Closed += (_, _) => _previewFocusRestoreTimer?.Stop();
     }
 
     private void OnLoaded(object sender, RoutedEventArgs e)
@@ -190,12 +183,12 @@ public partial class MainWindow : Window
             SbStatus.Text = "Остановлено";
             SbDone.Visibility = Visibility.Collapsed;
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            MessageBox.Show(this, ex.Message, "Ошибка", MessageBoxButton.OK, MessageBoxImage.Error);
-            TxtStatus.Text = "Ошибка.";
-            SbStatus.Text = "Ошибка";
-            SbDone.Visibility = Visibility.Collapsed;
+            // Битые/недоступные файлы не должны ронять поиск и не показывают диалог.
+            TxtStatus.Text = "Сканирование завершено (часть файлов могла быть пропущена).";
+            SbStatus.Text = "Готово";
+            SbDone.Visibility = Visibility.Visible;
         }
         finally
         {
@@ -360,15 +353,22 @@ public partial class MainWindow : Window
 
         var progressHit = new Progress<FoundFileEntry>(entry =>
         {
-            // Фильтрация дублей и буферизация, чтобы DataGrid не обновлялся на каждый hit.
-            if (!_hitPaths.Add(entry.FilePath))
-                return;
-
-            _pendingHits.Enqueue(entry);
+            try
+            {
+                if (!_hitPaths.Add(entry.FilePath))
+                    return;
+                _pendingHits.Enqueue(entry);
+            }
+            catch
+            {
+                /* не роняем Dispatcher из-за одного битого результата */
+            }
         });
 
         var progressScan = new Progress<DocumentSearchService.ScanProgressInfo>(info =>
         {
+            try
+            {
             var now = DateTime.UtcNow;
             var doUi = (now - _lastUiProgressUpdateUtc) > TimeSpan.FromMilliseconds(250);
             if (doUi)
@@ -414,6 +414,11 @@ public partial class MainWindow : Window
                     _activeCheckpoint.LastEnqueuedFilePath = info.LastEnqueuedFilePath;
                 if (!string.IsNullOrWhiteSpace(info.CurrentRootPath))
                     _activeCheckpoint.LastRootPath = info.CurrentRootPath;
+            }
+            }
+            catch
+            {
+                /* прогресс не должен прерывать сканирование */
             }
         });
 
@@ -478,7 +483,7 @@ public partial class MainWindow : Window
 
         _previewPendingRow = row;
         _previewDebounceTimer.Interval = TimeSpan.FromMilliseconds(
-            string.Equals(row.Extension, ".doc", StringComparison.OrdinalIgnoreCase) ? 700 : 320);
+            string.Equals(row.Extension, ".doc", StringComparison.OrdinalIgnoreCase) ? 280 : 80);
         PreviewBox.Document = new FlowDocument();
         SetPreviewLoading(true);
         RestoreFocusToResultsGrid();
@@ -598,6 +603,94 @@ public partial class MainWindow : Window
             ScrollPreviewToFirstHighlight();
         });
         RestoreFocusToResultsGrid();
+    }
+
+    private static bool IsResultNavigationKey(Key key) =>
+        key is Key.Up or Key.Down or Key.Left or Key.Right or Key.PageUp or Key.PageDown or Key.Home or Key.End;
+
+    /// <summary>Стрелки при фокусе на DataGridRow не двигают выделение — задаём индекс явно и оставляем фокус на строке.</summary>
+    private bool TryNavigateResults(Key key)
+    {
+        var count = ResultGrid.Items.Count;
+        if (count == 0)
+            return false;
+
+        var current = ResultGrid.SelectedItem as FoundFileEntry;
+        var idx = current != null ? ResultGrid.Items.IndexOf(current) : -1;
+
+        var newIdx = idx;
+        switch (key)
+        {
+            case Key.Up:
+            case Key.Left:
+                newIdx = idx <= 0 ? 0 : idx - 1;
+                break;
+            case Key.Down:
+            case Key.Right:
+                newIdx = idx < 0 ? 0 : Math.Min(count - 1, idx + 1);
+                break;
+            case Key.Home:
+                newIdx = 0;
+                break;
+            case Key.End:
+                newIdx = count - 1;
+                break;
+            case Key.PageUp:
+                newIdx = idx < 0 ? 0 : Math.Max(0, idx - 10);
+                break;
+            case Key.PageDown:
+                newIdx = idx < 0 ? 0 : Math.Min(count - 1, idx + 10);
+                break;
+            default:
+                return false;
+        }
+
+        if (newIdx < 0 || newIdx >= count)
+            return false;
+
+        var item = ResultGrid.Items[newIdx];
+        if (!ReferenceEquals(ResultGrid.SelectedItem, item))
+            ResultGrid.SelectedItem = item;
+        ResultGrid.ScrollIntoView(item);
+        return true;
+    }
+
+    private bool ShouldIgnoreGlobalResultNavigation()
+    {
+        var fe = Keyboard.FocusedElement;
+        if (fe is TextBoxBase || fe is PasswordBox)
+            return true;
+        if (fe is MenuItem || fe is ContextMenu)
+            return true;
+        if (fe is DependencyObject o)
+        {
+            if (IsDescendantOf(RootsList, o) || IsDescendantOf(CustomWordsList, o))
+                return true;
+        }
+
+        return false;
+    }
+
+    private void MainWindow_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (!IsResultNavigationKey(e.Key))
+            return;
+        if ((Keyboard.Modifiers & ModifierKeys.Shift) != 0 && ResultGrid.SelectionMode == DataGridSelectionMode.Extended)
+            return;
+        if (ShouldIgnoreGlobalResultNavigation())
+            return;
+        if (ResultGrid.Items.Count == 0)
+            return;
+
+        var fe = Keyboard.FocusedElement as DependencyObject;
+        if (fe != null && IsDescendantOf(ResultGrid, fe))
+            return;
+
+        if (!TryNavigateResults(e.Key))
+            return;
+
+        e.Handled = true;
+        FocusSelectedResultRow();
     }
 
     private void PreviewHost_GotKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
@@ -724,24 +817,10 @@ public partial class MainWindow : Window
         }
     }
 
-    /// <summary>Отложенный возврат фокуса (debounce): один срабатываний после серии обновлений предпросмотра.</summary>
+    /// <summary>Возврат клавиатурного фокуса на выбранную строку — без таймера, чтобы стрелки срабатывали с первого нажатия.</summary>
     private void RestoreFocusToResultsGrid()
     {
-        if (_previewFocusRestoreTimer == null)
-        {
-            _previewFocusRestoreTimer = new DispatcherTimer(DispatcherPriority.Background)
-            {
-                Interval = TimeSpan.FromMilliseconds(PreviewFocusRestoreDelayMs)
-            };
-            _previewFocusRestoreTimer.Tick += (_, _) =>
-            {
-                _previewFocusRestoreTimer.Stop();
-                FocusSelectedResultRow();
-            };
-        }
-
-        _previewFocusRestoreTimer.Stop();
-        _previewFocusRestoreTimer.Start();
+        Dispatcher.BeginInvoke(DispatcherPriority.Input, FocusSelectedResultRow);
     }
 
     private void ScrollPreviewToFirstHighlight()
@@ -826,7 +905,11 @@ public partial class MainWindow : Window
             return;
         try
         {
-            Process.Start(new ProcessStartInfo(row.FilePath) { UseShellExecute = true });
+            var path = row.FilePath;
+            var sepIdx = path.IndexOf("::", StringComparison.Ordinal);
+            if (sepIdx >= 0)
+                path = path[..sepIdx];
+            Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
         }
         catch (Exception ex)
         {
@@ -840,6 +923,18 @@ public partial class MainWindow : Window
         {
             e.Handled = true;
             PromptDeleteSelected();
+            return;
+        }
+
+        if (!IsResultNavigationKey(e.Key))
+            return;
+        if ((Keyboard.Modifiers & ModifierKeys.Shift) != 0 && ResultGrid.SelectionMode == DataGridSelectionMode.Extended)
+            return;
+
+        if (TryNavigateResults(e.Key))
+        {
+            e.Handled = true;
+            FocusSelectedResultRow();
         }
     }
 

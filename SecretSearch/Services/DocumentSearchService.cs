@@ -150,17 +150,28 @@ public static class DocumentSearchService
         long totalCandidates = 0;
         await Task.Run(() =>
         {
-            foreach (var _ in EnumerateWorkItems(roots, options, checkpoint, ct))
+            try
             {
-                totalCandidates++;
-                if ((totalCandidates & 0x1FF) == 0)
+                foreach (var _ in EnumerateWorkItems(roots, options, checkpoint, ct))
                 {
-                    onProgress.Report(new ScanProgressInfo
+                    totalCandidates++;
+                    if ((totalCandidates & 0x1FF) == 0)
                     {
-                        IsCountingPhase = true,
-                        CountingProgress = totalCandidates
-                    });
+                        onProgress.Report(new ScanProgressInfo
+                        {
+                            IsCountingPhase = true,
+                            CountingProgress = totalCandidates
+                        });
+                    }
                 }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                // Подсчёт мог оборваться на проблемном пути — продолжаем с тем, что успели.
             }
         }, ct).ConfigureAwait(false);
 
@@ -183,26 +194,37 @@ public static class DocumentSearchService
 
         var producerTask = Task.Run(() =>
         {
-            foreach (var (root, path) in EnumerateWorkItems(roots, options, checkpoint, ct))
+            try
             {
-                ct.ThrowIfCancellationRequested();
-
-                queue.Add(new ScanWorkItem { RootPath = root, FilePath = path }, ct);
-                var p = Interlocked.Increment(ref produced);
-                lastProcessed = path;
-
-                if ((p & 0x7F) == 0)
+                foreach (var (root, path) in EnumerateWorkItems(roots, options, checkpoint, ct))
                 {
-                    onProgress.Report(new ScanProgressInfo
+                    ct.ThrowIfCancellationRequested();
+
+                    queue.Add(new ScanWorkItem { RootPath = root, FilePath = path }, ct);
+                    var p = Interlocked.Increment(ref produced);
+                    lastProcessed = path;
+
+                    if ((p & 0x7F) == 0)
                     {
-                        TotalCandidates = totalCandidates,
-                        ProducedCount = totalCandidates,
-                        ProcessedCount = Volatile.Read(ref processed),
-                        CurrentRootPath = root,
-                        CurrentFilePath = path,
-                        LastEnqueuedFilePath = path
-                    });
+                        onProgress.Report(new ScanProgressInfo
+                        {
+                            TotalCandidates = totalCandidates,
+                            ProducedCount = totalCandidates,
+                            ProcessedCount = Volatile.Read(ref processed),
+                            CurrentRootPath = root,
+                            CurrentFilePath = path,
+                            LastEnqueuedFilePath = path
+                        });
+                    }
                 }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                // Сбой перечисления (доступ к диску и т.п.) — завершаем очередь без падения всего поиска.
             }
         }, ct);
 
@@ -394,76 +416,87 @@ public static class DocumentSearchService
         IProgress<FoundFileEntry> onHit,
         CancellationToken ct)
     {
-        ct.ThrowIfCancellationRequested();
-
-        var ext = Path.GetExtension(filePath);
-
-        // DST — просто выводим.
-        if (LooksLikeDstCandidate(ext, options))
+        try
         {
-            var fiDst = new FileInfo(filePath);
+            ct.ThrowIfCancellationRequested();
+
+            var ext = Path.GetExtension(filePath);
+
+            // DST — просто выводим.
+            if (LooksLikeDstCandidate(ext, options))
+            {
+                var fiDst = new FileInfo(filePath);
+                onHit.Report(new FoundFileEntry
+                {
+                    FilePath = filePath,
+                    FileName = fiDst.Name,
+                    Extension = fiDst.Extension,
+                    SizeBytes = fiDst.Length,
+                    WordsFound = "—",
+                    KeywordsMatched = new List<string>(),
+                    MatchInTopRegion = false,
+                    IsInArchive = false,
+                    PreviewText = null
+                });
+                return;
+            }
+
+            // CER — фильтр по имени, без поиска по словам.
+            if (CerExt.Contains(ext) && options.SearchCer && LooksLikeCustomCer(filePath))
+            {
+                var fiCer = new FileInfo(filePath);
+                onHit.Report(new FoundFileEntry
+                {
+                    FilePath = filePath,
+                    FileName = fiCer.Name,
+                    Extension = fiCer.Extension,
+                    SizeBytes = fiCer.Length,
+                    WordsFound = "—",
+                    KeywordsMatched = new List<string>(),
+                    MatchInTopRegion = false,
+                    IsInArchive = false,
+                    PreviewText = null
+                });
+                return;
+            }
+
+            // Если файл — архив и галочка включена — сканируем содержимое.
+            if (options.CheckArchives && ArchiveExt.Contains(ext))
+            {
+                ScanArchive(filePath, options, keywords, onHit, ct);
+                return;
+            }
+
+            // Иначе это документ, который нужно проверять словами.
+            if (keywords.Count == 0)
+                return;
+
+            if (!DocumentTextExtractor.TryMatchKeywordsInFile(filePath, keywords, out var matched, out var topMatch, out _))
+                return;
+
+            var fi = new FileInfo(filePath);
+
             onHit.Report(new FoundFileEntry
             {
                 FilePath = filePath,
-                FileName = fiDst.Name,
-                Extension = fiDst.Extension,
-                SizeBytes = fiDst.Length,
-                WordsFound = "—",
-                KeywordsMatched = new List<string>(),
-                MatchInTopRegion = false,
+                FileName = fi.Name,
+                Extension = fi.Extension,
+                SizeBytes = fi.Length,
+                WordsFound = string.Join("; ", matched.OrderBy(x => x, StringComparer.OrdinalIgnoreCase)),
+                KeywordsMatched = matched.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList(),
+                MatchInTopRegion = topMatch,
                 IsInArchive = false,
                 PreviewText = null
             });
-            return;
         }
-
-        // CER — фильтр по имени, без поиска по словам.
-        if (CerExt.Contains(ext) && options.SearchCer && LooksLikeCustomCer(filePath))
+        catch (OperationCanceledException)
         {
-            var fiCer = new FileInfo(filePath);
-            onHit.Report(new FoundFileEntry
-            {
-                FilePath = filePath,
-                FileName = fiCer.Name,
-                Extension = fiCer.Extension,
-                SizeBytes = fiCer.Length,
-                WordsFound = "—",
-                KeywordsMatched = new List<string>(),
-                MatchInTopRegion = false,
-                IsInArchive = false,
-                PreviewText = null
-            });
-            return;
+            throw;
         }
-
-        // Если файл — архив и галочка включена — сканируем содержимое.
-        if (options.CheckArchives && ArchiveExt.Contains(ext))
+        catch
         {
-            ScanArchive(filePath, options, keywords, onHit, ct);
-            return;
+            // Битый/заблокированный файл — пропускаем без сообщений.
         }
-
-        // Иначе это документ, который нужно проверять словами.
-        if (keywords.Count == 0)
-            return;
-
-        if (!DocumentTextExtractor.TryMatchKeywordsInFile(filePath, keywords, out var matched, out var topMatch, out _))
-            return;
-
-        var fi = new FileInfo(filePath);
-
-        onHit.Report(new FoundFileEntry
-        {
-            FilePath = filePath,
-            FileName = fi.Name,
-            Extension = fi.Extension,
-            SizeBytes = fi.Length,
-            WordsFound = string.Join("; ", matched.OrderBy(x => x, StringComparer.OrdinalIgnoreCase)),
-            KeywordsMatched = matched.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList(),
-            MatchInTopRegion = topMatch,
-            IsInArchive = false,
-            PreviewText = null
-        });
     }
 
     private static void ScanArchive(
@@ -476,6 +509,9 @@ public static class DocumentSearchService
         var tmpRoot = Path.Combine(Path.GetTempPath(), "SecretSearch_" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(tmpRoot);
 
+        var innerHits = new List<FoundFileEntry>();
+        void AddInner(FoundFileEntry e) => innerHits.Add(e);
+
         try
         {
             var outerExt = Path.GetExtension(archivePath);
@@ -483,11 +519,45 @@ public static class DocumentSearchService
             // ZIP: сначала System.IO.Compression (лучше совместимость с «обычными» zip), иначе SharpCompress.
             if (outerExt.Equals(".zip", StringComparison.OrdinalIgnoreCase))
             {
-                if (TryScanZipWithSystemIo(archivePath, tmpRoot, options, keywords, onHit, ct))
-                    return;
+                if (!TryScanZipWithSystemIo(archivePath, tmpRoot, options, keywords, AddInner, ct))
+                    ScanArchiveWithSharpCompress(archivePath, tmpRoot, options, keywords, AddInner, ct);
+            }
+            else
+                ScanArchiveWithSharpCompress(archivePath, tmpRoot, options, keywords, AddInner, ct);
+
+            if (innerHits.Count == 0)
+                return;
+
+            var summaryKw = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var e in innerHits)
+            {
+                foreach (var k in e.KeywordsMatched)
+                    summaryKw.Add(k);
             }
 
-            ScanArchiveWithSharpCompress(archivePath, tmpRoot, options, keywords, onHit, ct);
+            var fiArc = new FileInfo(archivePath);
+            var wordsSummary = summaryKw.Count > 0
+                ? string.Join("; ", summaryKw.OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
+                : "—";
+
+            onHit.Report(new FoundFileEntry
+            {
+                FilePath = archivePath,
+                FileName = fiArc.Name,
+                Extension = fiArc.Extension,
+                SizeBytes = fiArc.Exists ? fiArc.Length : 0,
+                WordsFound = wordsSummary,
+                KeywordsMatched = summaryKw.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList(),
+                MatchInTopRegion = false,
+                IsInArchive = false,
+                IsArchiveSummary = true,
+                ArchivePath = null,
+                InnerPath = null,
+                PreviewText = null
+            });
+
+            foreach (var e in innerHits)
+                onHit.Report(e);
         }
         catch
         {
@@ -505,7 +575,7 @@ public static class DocumentSearchService
         string tmpRoot,
         SearchOptions options,
         List<string> keywords,
-        IProgress<FoundFileEntry> onHit,
+        Action<FoundFileEntry> onHit,
         CancellationToken ct)
     {
         try
@@ -521,69 +591,80 @@ public static class DocumentSearchService
 
             foreach (var entry in zip.Entries)
             {
-                ct.ThrowIfCancellationRequested();
-
-                if (string.IsNullOrEmpty(entry.Name))
-                    continue;
-
-                var raw = entry.FullName;
-                if (raw.EndsWith('/') || raw.EndsWith('\\'))
-                    continue;
-
-                var innerKey = ArchivePathUtil.NormalizeInnerPath(raw);
-                if (string.IsNullOrEmpty(innerKey))
-                    continue;
-
-                var innerExt = Path.GetExtension(innerKey);
-                long size = 0;
                 try
                 {
-                    size = entry.Length;
+                    ct.ThrowIfCancellationRequested();
+
+                    // Не полагаемся на entry.Name: у части ZIP (особенно со вложенными путями) оно бывает пустым.
+                    var raw = entry.FullName;
+                    if (string.IsNullOrWhiteSpace(raw))
+                        continue;
+                    if (raw.EndsWith('/') || raw.EndsWith('\\'))
+                        continue;
+
+                    var innerKey = ArchivePathUtil.NormalizeInnerPath(raw);
+                    if (string.IsNullOrEmpty(innerKey))
+                        continue;
+
+                    var innerExt = Path.GetExtension(innerKey);
+                    long size = 0;
+                    try
+                    {
+                        size = entry.Length;
+                    }
+                    catch
+                    {
+                        /* длина недоступна */
+                    }
+
+                    if (TryReportArchiveDstOrCer(archivePath, innerKey, innerExt, size, options, onHit))
+                        continue;
+
+                    if (keywords.Count == 0 || !LooksLikeDocCandidate(innerExt, options))
+                        continue;
+
+                    if (size > ArchiveEntryMaxBytes)
+                        continue;
+
+                    var tempFileName = Path.Combine(tmpRoot, Guid.NewGuid().ToString("N") + innerExt);
+                    try
+                    {
+                        using (var entryStream = entry.Open())
+                        using (var outFs = File.Create(tempFileName))
+                        {
+                            entryStream.CopyTo(outFs);
+                        }
+
+                        if (!DocumentTextExtractor.TryMatchKeywordsInFile(tempFileName, keywords, out var matched, out var topMatch, out _))
+                            continue;
+
+                        onHit(new FoundFileEntry
+                        {
+                            FilePath = archivePath + "::" + innerKey,
+                            FileName = Path.GetFileName(innerKey),
+                            Extension = innerExt,
+                            SizeBytes = size,
+                            WordsFound = string.Join("; ", matched.OrderBy(x => x, StringComparer.OrdinalIgnoreCase)),
+                            KeywordsMatched = matched.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList(),
+                            MatchInTopRegion = topMatch,
+                            IsInArchive = true,
+                            ArchivePath = archivePath,
+                            InnerPath = innerKey,
+                            PreviewText = null
+                        });
+                    }
+                    finally
+                    {
+                        try { File.Delete(tempFileName); } catch { /* ignore */ }
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
                 }
                 catch
                 {
-                    /* длина недоступна */
-                }
-
-                if (TryReportArchiveDstOrCer(archivePath, innerKey, innerExt, size, options, onHit))
-                    continue;
-
-                if (keywords.Count == 0 || !LooksLikeDocCandidate(innerExt, options))
-                    continue;
-
-                if (size > ArchiveEntryMaxBytes)
-                    continue;
-
-                var tempFileName = Path.Combine(tmpRoot, Guid.NewGuid().ToString("N") + innerExt);
-                try
-                {
-                    using (var entryStream = entry.Open())
-                    using (var outFs = File.Create(tempFileName))
-                    {
-                        entryStream.CopyTo(outFs);
-                    }
-
-                    if (!DocumentTextExtractor.TryMatchKeywordsInFile(tempFileName, keywords, out var matched, out var topMatch, out _))
-                        continue;
-
-                    onHit.Report(new FoundFileEntry
-                    {
-                        FilePath = archivePath + "::" + innerKey,
-                        FileName = Path.GetFileName(innerKey),
-                        Extension = innerExt,
-                        SizeBytes = size,
-                        WordsFound = string.Join("; ", matched.OrderBy(x => x, StringComparer.OrdinalIgnoreCase)),
-                        KeywordsMatched = matched.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList(),
-                        MatchInTopRegion = topMatch,
-                        IsInArchive = true,
-                        ArchivePath = archivePath,
-                        InnerPath = innerKey,
-                        PreviewText = null
-                    });
-                }
-                finally
-                {
-                    try { File.Delete(tempFileName); } catch { /* ignore */ }
+                    /* битая запись zip */
                 }
             }
 
@@ -608,7 +689,7 @@ public static class DocumentSearchService
         string tmpRoot,
         SearchOptions options,
         List<string> keywords,
-        IProgress<FoundFileEntry> onHit,
+        Action<FoundFileEntry> onHit,
         CancellationToken ct)
     {
         using var fs = new FileStream(
@@ -622,56 +703,67 @@ public static class DocumentSearchService
 
         foreach (var entry in archive.Entries)
         {
-            ct.ThrowIfCancellationRequested();
-            if (entry.IsDirectory)
-                continue;
-
-            var innerKey = ArchivePathUtil.NormalizeInnerPath(entry.Key ?? "");
-            if (string.IsNullOrEmpty(innerKey))
-                continue;
-
-            var innerExt = Path.GetExtension(innerKey);
-            var size = entry.Size;
-
-            if (TryReportArchiveDstOrCer(archivePath, innerKey, innerExt, size, options, onHit))
-                continue;
-
-            if (keywords.Count == 0 || !LooksLikeDocCandidate(innerExt, options))
-                continue;
-
-            if (size >= 0 && size > ArchiveEntryMaxBytes)
-                continue;
-
-            var tempFileName = Path.Combine(tmpRoot, Guid.NewGuid().ToString("N") + innerExt);
             try
             {
-                using (var entryStream = entry.OpenEntryStream())
-                using (var outFs = File.Create(tempFileName))
-                {
-                    entryStream.CopyTo(outFs);
-                }
-
-                if (!DocumentTextExtractor.TryMatchKeywordsInFile(tempFileName, keywords, out var matched, out var topMatch, out _))
+                ct.ThrowIfCancellationRequested();
+                if (entry.IsDirectory)
                     continue;
 
-                onHit.Report(new FoundFileEntry
+                var innerKey = ArchivePathUtil.NormalizeInnerPath(entry.Key ?? "");
+                if (string.IsNullOrEmpty(innerKey))
+                    continue;
+
+                var innerExt = Path.GetExtension(innerKey);
+                var size = entry.Size;
+
+                if (TryReportArchiveDstOrCer(archivePath, innerKey, innerExt, size, options, onHit))
+                    continue;
+
+                if (keywords.Count == 0 || !LooksLikeDocCandidate(innerExt, options))
+                    continue;
+
+                if (size >= 0 && size > ArchiveEntryMaxBytes)
+                    continue;
+
+                var tempFileName = Path.Combine(tmpRoot, Guid.NewGuid().ToString("N") + innerExt);
+                try
                 {
-                    FilePath = archivePath + "::" + innerKey,
-                    FileName = Path.GetFileName(innerKey),
-                    Extension = innerExt,
-                    SizeBytes = size,
-                    WordsFound = string.Join("; ", matched.OrderBy(x => x, StringComparer.OrdinalIgnoreCase)),
-                    KeywordsMatched = matched.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList(),
-                    MatchInTopRegion = topMatch,
-                    IsInArchive = true,
-                    ArchivePath = archivePath,
-                    InnerPath = innerKey,
-                    PreviewText = null
-                });
+                    using (var entryStream = entry.OpenEntryStream())
+                    using (var outFs = File.Create(tempFileName))
+                    {
+                        entryStream.CopyTo(outFs);
+                    }
+
+                    if (!DocumentTextExtractor.TryMatchKeywordsInFile(tempFileName, keywords, out var matched, out var topMatch, out _))
+                        continue;
+
+                    onHit(new FoundFileEntry
+                    {
+                        FilePath = archivePath + "::" + innerKey,
+                        FileName = Path.GetFileName(innerKey),
+                        Extension = innerExt,
+                        SizeBytes = size,
+                        WordsFound = string.Join("; ", matched.OrderBy(x => x, StringComparer.OrdinalIgnoreCase)),
+                        KeywordsMatched = matched.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList(),
+                        MatchInTopRegion = topMatch,
+                        IsInArchive = true,
+                        ArchivePath = archivePath,
+                        InnerPath = innerKey,
+                        PreviewText = null
+                    });
+                }
+                finally
+                {
+                    try { File.Delete(tempFileName); } catch { /* ignore */ }
+                }
             }
-            finally
+            catch (OperationCanceledException)
             {
-                try { File.Delete(tempFileName); } catch { /* ignore */ }
+                throw;
+            }
+            catch
+            {
+                // Повреждённая запись в архиве — следующая.
             }
         }
     }
@@ -682,11 +774,11 @@ public static class DocumentSearchService
         string innerExt,
         long size,
         SearchOptions options,
-        IProgress<FoundFileEntry> onHit)
+        Action<FoundFileEntry> onHit)
     {
         if (LooksLikeDstCandidate(innerExt, options))
         {
-            onHit.Report(new FoundFileEntry
+            onHit(new FoundFileEntry
             {
                 FilePath = archivePath + "::" + innerKey,
                 FileName = Path.GetFileName(innerKey),
@@ -705,7 +797,7 @@ public static class DocumentSearchService
 
         if (CerExt.Contains(innerExt) && options.SearchCer && LooksLikeCustomCer(innerKey))
         {
-            onHit.Report(new FoundFileEntry
+            onHit(new FoundFileEntry
             {
                 FilePath = archivePath + "::" + innerKey,
                 FileName = Path.GetFileName(innerKey),

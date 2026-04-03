@@ -13,6 +13,10 @@ public sealed class FoundFileEntry
 
     // true, если документ найден внутри архива (zip/rar).
     public bool IsInArchive { get; set; }
+
+    /// <summary>Сводная строка по самому файлу архива (есть совпадения внутри).</summary>
+    public bool IsArchiveSummary { get; set; }
+
     public string? ArchivePath { get; set; }
     public string? InnerPath { get; set; }
 
@@ -36,6 +40,8 @@ public sealed class FoundFileEntry
             return "DST";
         if (e == ".cer")
             return "CER";
+        if (e is ".zip" or ".rar")
+            return "Архив";
         return "—";
     }
 

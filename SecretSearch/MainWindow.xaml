@@ -4,6 +4,7 @@
         xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
         mc:Ignorable="d"
+        PreviewKeyDown="MainWindow_PreviewKeyDown"
         Title="СканСекретки | v 1.0 | Создатель: Спиркин В.А."
         Height="640" Width="1180"
         MinHeight="520" MinWidth="980"
@@ -164,6 +165,12 @@
                     <Style TargetType="DataGridRow">
                         <Setter Property="Foreground" Value="#111827"/>
                         <Style.Triggers>
+                            <MultiDataTrigger>
+                                <MultiDataTrigger.Conditions>
+                                    <Condition Binding="{Binding IsArchiveSummary}" Value="True"/>
+                                </MultiDataTrigger.Conditions>
+                                <Setter Property="Background" Value="#FDE68A"/>
+                            </MultiDataTrigger>
                             <MultiDataTrigger>
                                 <MultiDataTrigger.Conditions>
                                     <Condition Binding="{Binding IsInArchive}" Value="True"/>

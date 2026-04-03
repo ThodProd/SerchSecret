@@ -855,6 +855,9 @@ public static class DocumentTextExtractor
     {
         try
         {
+            if (entry.IsArchiveSummary)
+                return ("", "Строка — сам архив. Для предпросмотра текста выберите файл внутри архива (строка с сиреневым фоном).");
+
             if (entry.IsInArchive)
             {
                 if (string.IsNullOrWhiteSpace(entry.ArchivePath) || string.IsNullOrWhiteSpace(entry.InnerPath))
