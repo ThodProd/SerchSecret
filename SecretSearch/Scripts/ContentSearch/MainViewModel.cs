@@ -12,7 +12,6 @@ using SecretSearch.Services.Backup;
 using SecretSearch.Services.Config;
 using SecretSearch.Services.Delete;
 using SecretSearch.Services.Processing;
-using SecretSearch.Services.Search;
 using SecretSearch.ViewModels.Base;
 
 namespace SecretSearch.ViewModels;
@@ -81,6 +80,8 @@ public sealed class MainViewModel : ObservableObject
     private bool _presetGrif;
     private FoundFileEntry? _selectedFile;
     private FlowDocument _previewDocument = new(new Paragraph(new Run("Выберите файл для предпросмотра.")));
+    private string _webPreviewPlainText = "";
+    private IReadOnlyList<string> _webPreviewKeywords = Array.Empty<string>();
     private string? _selectedRoot;
     private string? _selectedKeyword;
     private string? _selectedCustomExtension;
@@ -96,7 +97,7 @@ public sealed class MainViewModel : ObservableObject
         _previewService = previewService;
         _fileDeletionService = fileDeletionService;
         _uiContext = SynchronizationContext.Current ?? new SynchronizationContext();
-        FileSearch = new EverythingSearchViewModel();
+        FileSearch = new SimpleSearchViewModel();
 
         SearchRoots = new ObservableCollection<string>();
         CustomKeywords = new ObservableCollection<string>();
@@ -123,7 +124,7 @@ public sealed class MainViewModel : ObservableObject
         LoadConfig(_configService.Load());
     }
 
-    public EverythingSearchViewModel FileSearch { get; }
+    public SimpleSearchViewModel FileSearch { get; }
 
     public ObservableCollection<string> SearchRoots { get; }
     public ObservableCollection<string> CustomKeywords { get; }
@@ -429,6 +430,74 @@ public sealed class MainViewModel : ObservableObject
     {
         get => _previewDocument;
         set => SetProperty(ref _previewDocument, value);
+    }
+
+    /// <summary>Плоский текст предпросмотра для WebView (React).</summary>
+    public string WebPreviewPlainText
+    {
+        get => _webPreviewPlainText;
+        private set => SetProperty(ref _webPreviewPlainText, value);
+    }
+
+    /// <summary>Ключевые слова для подсветки в веб-предпросмотре.</summary>
+    public IReadOnlyList<string> WebPreviewKeywords
+    {
+        get => _webPreviewKeywords;
+        private set => SetProperty(ref _webPreviewKeywords, value);
+    }
+
+    /// <summary>Строки таблицы «Поиск и анализ» с учётом фильтра представления.</summary>
+    public IEnumerable<FoundFileEntry> EnumerateVisibleContentFiles()
+    {
+        foreach (var item in ContentFilesView)
+        {
+            if (item is FoundFileEntry e)
+                yield return e;
+        }
+    }
+
+    public void RemoveSearchRootByPath(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return;
+
+        var trimmed = path.Trim();
+        for (var i = SearchRoots.Count - 1; i >= 0; i--)
+        {
+            if (string.Equals(SearchRoots[i], trimmed, StringComparison.OrdinalIgnoreCase))
+                SearchRoots.RemoveAt(i);
+        }
+
+        SaveConfig();
+    }
+
+    public void RemoveCustomKeywordByText(string keyword)
+    {
+        if (string.IsNullOrWhiteSpace(keyword))
+            return;
+
+        for (var i = CustomKeywords.Count - 1; i >= 0; i--)
+        {
+            if (string.Equals(CustomKeywords[i], keyword, StringComparison.OrdinalIgnoreCase))
+                CustomKeywords.RemoveAt(i);
+        }
+
+        SaveConfig();
+    }
+
+    public void RemoveCustomExtensionByText(string extension)
+    {
+        if (string.IsNullOrWhiteSpace(extension))
+            return;
+
+        for (var i = CustomExtensions.Count - 1; i >= 0; i--)
+        {
+            if (string.Equals(CustomExtensions[i], extension, StringComparison.OrdinalIgnoreCase))
+                CustomExtensions.RemoveAt(i);
+        }
+
+        UpdateContentFilters();
+        SaveConfig();
     }
 
     public async Task LoadBackupAsync(BackupSession session, bool continueSearch)
@@ -830,6 +899,8 @@ public sealed class MainViewModel : ObservableObject
                 if (requestId != _previewRequestId)
                     return;
                 PreviewDocument = new FlowDocument(new Paragraph(new Run("Выберите файл для предпросмотра.")));
+                WebPreviewPlainText = "";
+                WebPreviewKeywords = Array.Empty<string>();
                 IsPreviewLoading = false;
             }).ConfigureAwait(false);
             return;
@@ -866,12 +937,28 @@ public sealed class MainViewModel : ObservableObject
                 {
                     PreviewDocument = BuildPreviewFlowDocument(result, file);
                     if (!string.IsNullOrWhiteSpace(result.Error))
+                    {
                         StatusText = result.Error;
+                        WebPreviewPlainText = result.Error;
+                        WebPreviewKeywords = file.KeywordsMatched;
+                    }
+                    else if (!string.IsNullOrWhiteSpace(result.RawText))
+                    {
+                        WebPreviewPlainText = result.RawText;
+                        WebPreviewKeywords = file.KeywordsMatched;
+                    }
+                    else
+                    {
+                        WebPreviewPlainText = "(пустой документ)";
+                        WebPreviewKeywords = file.KeywordsMatched;
+                    }
                 }
                 catch (Exception ex)
                 {
                     PreviewDocument = new FlowDocument(new Paragraph(new Run($"Не удалось показать документ: {ex.Message}")));
                     StatusText = ex.Message;
+                    WebPreviewPlainText = $"Не удалось показать документ: {ex.Message}";
+                    WebPreviewKeywords = file.KeywordsMatched;
                 }
                 finally
                 {
@@ -897,6 +984,8 @@ public sealed class MainViewModel : ObservableObject
                 {
                     PreviewDocument = new FlowDocument(new Paragraph(new Run($"Ошибка предпросмотра: {ex.Message}")));
                     StatusText = $"Ошибка предпросмотра: {ex.Message}";
+                    WebPreviewPlainText = $"Ошибка предпросмотра: {ex.Message}";
+                    WebPreviewKeywords = Array.Empty<string>();
                 }
                 catch
                 {
@@ -1030,6 +1119,9 @@ public sealed class MainViewModel : ObservableObject
         UpdateContentFilters();
         OnPropertyChanged(string.Empty);
     }
+
+    /// <summary>Сохранить настройки (для моста WebView и внешних вызовов).</summary>
+    public void SaveConfigurationSnapshot() => SaveConfig();
 
     private void SaveConfig()
     {
@@ -1218,5 +1310,168 @@ public sealed class MainViewModel : ObservableObject
             CustomExtensions = snapshot.CustomExtensions.ToList(),
             Ui = new UiConfig()
         };
+    }
+}
+
+public sealed class SearchCoordinator
+{
+    private readonly DocumentSearchService _documentSearchService;
+    private readonly BackupService _backupService;
+    private readonly int _backupIntervalFiles;
+    private readonly int _fileReadTimeoutMs;
+
+    private string _sessionId = Guid.NewGuid().ToString("N");
+    private SearchOptionsSnapshot _snapshot = new();
+    private ScanCheckpoint? _checkpoint;
+    private SearchRunContext? _runContext;
+    private int _lastBackedUpProcessedCount;
+
+    public SearchCoordinator(DocumentSearchService documentSearchService, BackupService backupService, int backupIntervalFiles, int fileReadTimeoutMs)
+    {
+        _documentSearchService = documentSearchService;
+        _backupService = backupService;
+        _backupIntervalFiles = Math.Max(1, backupIntervalFiles);
+        _fileReadTimeoutMs = Math.Max(1000, fileReadTimeoutMs);
+    }
+
+    public string CurrentSessionId => _sessionId;
+
+    public void RequestSkip(string? filePath) => _runContext?.RequestSkip(filePath);
+
+    public async Task RunSearchAsync(
+        SearchOptions options,
+        ScanCheckpoint? checkpoint,
+        IEnumerable<FoundFileEntry> existingFiles,
+        IProgress<SearchDiscoveredItem> onDiscovered,
+        IProgress<SearchProcessedItem> onProcessed,
+        IProgress<SearchProgressUpdate> onProgress,
+        CancellationToken cancellationToken)
+    {
+        _sessionId = Guid.NewGuid().ToString("N");
+        _snapshot = ToSnapshot(options);
+        _checkpoint = checkpoint ?? new ScanCheckpoint();
+        _runContext = new SearchRunContext
+        {
+            FileReadTimeoutMs = _fileReadTimeoutMs
+        };
+        _lastBackedUpProcessedCount = 0;
+
+        var backupFiles = existingFiles.ToList();
+        var wrappedProgress = new Progress<SearchProgressUpdate>(info =>
+        {
+            UpdateCheckpoint(info);
+            onProgress.Report(info);
+
+            if (info.ProcessedCount - _lastBackedUpProcessedCount >= _backupIntervalFiles)
+            {
+                _lastBackedUpProcessedCount = info.ProcessedCount;
+                SaveBackup(backupFiles, info.Stage, completed: false, info.CurrentFilePath, lastError: null);
+            }
+        });
+
+        var wrappedDiscovered = new Progress<SearchDiscoveredItem>(item =>
+        {
+            backupFiles.Add(BackupService.CloneEntry(item.Entry));
+            onDiscovered.Report(item);
+        });
+
+        var wrappedProcessed = new Progress<SearchProcessedItem>(item =>
+        {
+            ApplyProcessingResult(backupFiles, item);
+            onProcessed.Report(item);
+        });
+
+        try
+        {
+            await _documentSearchService.RunSearchAsync(
+                options,
+                checkpoint,
+                _runContext,
+                wrappedDiscovered,
+                wrappedProcessed,
+                wrappedProgress,
+                cancellationToken).ConfigureAwait(false);
+
+            SaveBackup(backupFiles, SearchStage.Completed, completed: true, lastProcessedFile: _checkpoint?.LastProcessedFilePath, lastError: null);
+        }
+        catch (OperationCanceledException)
+        {
+            SaveBackup(backupFiles, SearchStage.Cancelled, completed: false, lastProcessedFile: _checkpoint?.LastProcessedFilePath, lastError: null);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            SaveBackup(backupFiles, SearchStage.Error, completed: false, lastProcessedFile: _checkpoint?.LastProcessedFilePath, lastError: ex.Message);
+            throw;
+        }
+    }
+
+    public void SaveClosingBackup(IEnumerable<FoundFileEntry> files, SearchStage stage)
+    {
+        SaveBackup(files.ToList(), stage, completed: false, lastProcessedFile: _checkpoint?.LastProcessedFilePath, lastError: null);
+    }
+
+    private void SaveBackup(List<FoundFileEntry> files, SearchStage stage, bool completed, string? lastProcessedFile, string? lastError)
+    {
+        _backupService.SaveSession(
+            _sessionId,
+            _snapshot,
+            _checkpoint,
+            files,
+            stage,
+            completed,
+            lastProcessedFile,
+            lastError);
+    }
+
+    private void UpdateCheckpoint(SearchProgressUpdate info)
+    {
+        _checkpoint ??= new ScanCheckpoint();
+        _checkpoint.LastRootPath = info.CurrentRootPath ?? _checkpoint.LastRootPath;
+        _checkpoint.LastEnqueuedFilePath = info.LastEnqueuedFilePath ?? _checkpoint.LastEnqueuedFilePath;
+        _checkpoint.LastProcessedFilePath = info.CurrentFilePath ?? _checkpoint.LastProcessedFilePath;
+        _checkpoint.ProducedCount = info.TotalCount;
+        _checkpoint.SavedAt = DateTime.UtcNow;
+    }
+
+    private static void ApplyProcessingResult(List<FoundFileEntry> files, SearchProcessedItem processed)
+    {
+        var file = files.FirstOrDefault(x => string.Equals(x.FilePath, processed.FilePath, StringComparison.OrdinalIgnoreCase));
+        if (file == null)
+            return;
+
+        file.ProcessingState = processed.State;
+        file.WordsFound = processed.WordsFound;
+        file.KeywordsMatched = processed.KeywordsMatched;
+        file.MatchInTopRegion = processed.MatchInTopRegion;
+        file.LastError = processed.Error;
+    }
+
+    private static SearchOptionsSnapshot ToSnapshot(SearchOptions options)
+    {
+        var snapshot = new SearchOptionsSnapshot
+        {
+            SearchPdf = options.SearchPdf,
+            SearchWord = options.SearchWord,
+            SearchExcel = options.SearchExcel,
+            SearchDst = options.SearchDst,
+            SearchCer = options.SearchCer,
+            SearchAsd = options.SearchAsd,
+            CheckArchives = options.CheckArchives,
+            PresetDsp = options.PresetDsp,
+            PresetDspUsage = options.PresetDspUsage,
+            PresetSecret = options.PresetSecret,
+            PresetTopSecret = options.PresetTopSecret,
+            PresetSovSecret = options.PresetSovSecret,
+            PresetSpacedSecret = options.PresetSpacedSecret,
+            PresetDou = options.PresetDou,
+            PresetMemorandum = options.PresetMemorandum,
+            PresetGrif = options.PresetGrif
+        };
+
+        snapshot.CustomKeywords.AddRange(options.CustomKeywords);
+        snapshot.CustomExtensions.AddRange(options.CustomExtensions);
+        snapshot.RootPaths.AddRange(options.RootPaths);
+        return snapshot;
     }
 }

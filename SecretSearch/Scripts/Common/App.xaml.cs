@@ -7,7 +7,6 @@ using SecretSearch.Services.Backup;
 using SecretSearch.Services.Config;
 using SecretSearch.Services.Delete;
 using SecretSearch.Services.Processing;
-using SecretSearch.Services.Search;
 using SecretSearch.ViewModels;
 
 namespace SecretSearch;

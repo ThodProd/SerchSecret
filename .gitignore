@@ -1,5 +1,7 @@
 **/bin/
 **/obj/
+# Готовые деплои (exe из publish-deploy.ps1)
+SecretSearch/Deploy/win-x64/
 **/custom_publish*/
 **/publish/
 *.user
@@ -9,3 +11,8 @@
 # Сторонний пример (только справка), без бинарников
 SecretSearch/Пример/**/*.dll
 SecretSearch/Пример/**/*.exe
+
+.claude/
+Deploy/
+SecretSearch/web/node_modules/
+SecretSearch/web/dist/

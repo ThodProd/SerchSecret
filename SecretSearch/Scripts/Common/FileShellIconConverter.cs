@@ -1,11 +1,53 @@
+using System.Globalization;
+using System.IO;
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Data;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using SecretSearch.Models;
 
-namespace SecretSearch.Services.Processing;
+namespace SecretSearch.Converters;
+
+public sealed class FileShellIconConverter : IValueConverter
+{
+    public object Convert(object? value, Type targetType, object? parameter, CultureInfo culture)
+    {
+        try
+        {
+            return value switch
+            {
+                FoundFileEntry found => GetForFound(found),
+                string path => ShellIconProvider.GetSmallIcon(path, isDirectory: false, extension: Path.GetExtension(path)),
+                _ => ShellIconProvider.GetFallbackIcon()
+            };
+        }
+        catch
+        {
+            return ShellIconProvider.GetFallbackIcon();
+        }
+    }
+
+    public object ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture)
+        => Binding.DoNothing;
+
+    private static object GetForFound(FoundFileEntry entry)
+    {
+        if (entry.IsInArchive)
+            return ShellIconProvider.GetSmallIcon(entry.InnerPath ?? entry.FileName, isDirectory: false, extension: entry.Extension);
+
+        var path = ResolvePhysicalPath(entry.FilePath);
+        return ShellIconProvider.GetSmallIcon(path, isDirectory: false, extension: entry.Extension);
+    }
+
+    private static string ResolvePhysicalPath(string path)
+    {
+        var separatorIndex = path.IndexOf("::", StringComparison.Ordinal);
+        return separatorIndex >= 0 ? path[..separatorIndex] : path;
+    }
+}
 
 public static class ShellIconProvider
 {
@@ -21,9 +63,7 @@ public static class ShellIconProvider
     public static ImageSource GetSmallIcon(string? path, bool isDirectory, string? extension = null)
     {
         if (isDirectory)
-        {
             return Cache.GetOrAdd("dir", _ => TryGetShellIcon("C:\\", true, null) ?? FallbackIcon);
-        }
 
         var ext = NormalizeExtension(extension);
         if (!string.IsNullOrWhiteSpace(ext))
@@ -52,9 +92,7 @@ public static class ShellIconProvider
         {
             var attributes = isDirectory ? FileAttributeDirectory : FileAttributeNormal;
             var flags = ShgfiIcon | ShgfiSmallIcon | ShgfiUseFileAttributes;
-            var requestPath = isDirectory
-                ? "C:\\"
-                : BuildRequestPath(path, extension);
+            var requestPath = isDirectory ? "C:\\" : BuildRequestPath(path, extension);
 
             SHFILEINFO shinfo;
             var result = SHGetFileInfo(
