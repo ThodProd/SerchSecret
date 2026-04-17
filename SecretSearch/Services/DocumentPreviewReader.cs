@@ -25,6 +25,9 @@ public static class DocumentPreviewReader
 
             var fi = new FileInfo(filePath);
             const long maxPreviewBytes = 220L * 1024 * 1024;
+            if (fi.Length == 0)
+                return new PreviewResult("(пустой файл)", null);
+
             if (fi.Length > maxPreviewBytes)
                 return new PreviewResult("", "Файл слишком большой для предпросмотра.");
 

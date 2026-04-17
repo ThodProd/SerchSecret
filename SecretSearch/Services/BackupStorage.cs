@@ -12,13 +12,7 @@ public static class BackupStorage
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase
     };
 
-    public static string GetBackupsDir()
-    {
-        var baseDir = AppContext.BaseDirectory;
-        var dir = Path.Combine(baseDir, "Data", "Backups");
-        Directory.CreateDirectory(dir);
-        return dir;
-    }
+    public static string GetBackupsDir() => SecretSearch.AppPaths.GetBackupsDirectory();
 
     public static string SaveBackup(BackupSession session, bool isInterrupted, string? filePrefix = null)
     {

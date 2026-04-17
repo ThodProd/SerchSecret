@@ -1,31 +1,176 @@
+using SecretSearch.ViewModels.Base;
+
 namespace SecretSearch.Models;
 
-public sealed class FoundFileEntry
+public sealed class FoundFileEntry : ObservableObject
 {
-    public int Index { get; set; }
-    public string FilePath { get; set; } = "";
-    public string FileName { get; set; } = "";
-    public string Extension { get; set; } = "";
-    public long SizeBytes { get; set; }
-    public string WordsFound { get; set; } = "";
-    public bool MatchInTopRegion { get; set; }
-    public List<string> KeywordsMatched { get; set; } = new();
+    private int _index;
+    private string _filePath = "";
+    private string _fileName = "";
+    private string _extension = "";
+    private long _sizeBytes;
+    private string _wordsFound = "";
+    private bool _matchInTopRegion;
+    private List<string> _keywordsMatched = new();
+    private bool _isInArchive;
+    private bool _isArchiveSummary;
+    private string? _archivePath;
+    private string? _innerPath;
+    private string? _previewText;
+    private DateTime? _lastModifiedUtc;
+    private FileProcessingState _processingState = FileProcessingState.Pending;
+    private bool _isCurrentFile;
+    private string? _lastError;
+
+    public int Index
+    {
+        get => _index;
+        set => SetProperty(ref _index, value);
+    }
+
+    public string FilePath
+    {
+        get => _filePath;
+        set => SetProperty(ref _filePath, value);
+    }
+
+    public string FileName
+    {
+        get => _fileName;
+        set => SetProperty(ref _fileName, value);
+    }
+
+    public string Extension
+    {
+        get => _extension;
+        set
+        {
+            if (SetProperty(ref _extension, value))
+                OnPropertyChanged(nameof(KindLabel));
+        }
+    }
+
+    public long SizeBytes
+    {
+        get => _sizeBytes;
+        set
+        {
+            if (SetProperty(ref _sizeBytes, value))
+                OnPropertyChanged(nameof(SizeLabel));
+        }
+    }
+
+    public string WordsFound
+    {
+        get => _wordsFound;
+        set
+        {
+            if (SetProperty(ref _wordsFound, value))
+                OnPropertyChanged(nameof(StatusLabel));
+        }
+    }
+
+    public bool MatchInTopRegion
+    {
+        get => _matchInTopRegion;
+        set => SetProperty(ref _matchInTopRegion, value);
+    }
+
+    public List<string> KeywordsMatched
+    {
+        get => _keywordsMatched;
+        set
+        {
+            if (SetProperty(ref _keywordsMatched, value))
+                OnPropertyChanged(nameof(StatusLabel));
+        }
+    }
 
     // true, если документ найден внутри архива (zip/rar).
-    public bool IsInArchive { get; set; }
+    public bool IsInArchive
+    {
+        get => _isInArchive;
+        set => SetProperty(ref _isInArchive, value);
+    }
 
     /// <summary>Сводная строка по самому файлу архива (есть совпадения внутри).</summary>
-    public bool IsArchiveSummary { get; set; }
+    public bool IsArchiveSummary
+    {
+        get => _isArchiveSummary;
+        set => SetProperty(ref _isArchiveSummary, value);
+    }
 
-    public string? ArchivePath { get; set; }
-    public string? InnerPath { get; set; }
+    public string? ArchivePath
+    {
+        get => _archivePath;
+        set => SetProperty(ref _archivePath, value);
+    }
 
-    // Текст для предпросмотра (чтобы для архивов не надо было извлекать повторно).
-    public string? PreviewText { get; set; }
+    public string? InnerPath
+    {
+        get => _innerPath;
+        set => SetProperty(ref _innerPath, value);
+    }
+
+    // Текст для предпросмотра.
+    public string? PreviewText
+    {
+        get => _previewText;
+        set => SetProperty(ref _previewText, value);
+    }
+
+    /// <summary>Дата последнего изменения файла (UTC). Null для внутриархивных записей.</summary>
+    public DateTime? LastModifiedUtc
+    {
+        get => _lastModifiedUtc;
+        set
+        {
+            if (SetProperty(ref _lastModifiedUtc, value))
+                OnPropertyChanged(nameof(LastModifiedLabel));
+        }
+    }
+
+    public FileProcessingState ProcessingState
+    {
+        get => _processingState;
+        set
+        {
+            if (SetProperty(ref _processingState, value))
+                OnPropertyChanged(nameof(StatusLabel));
+        }
+    }
+
+    public bool IsCurrentFile
+    {
+        get => _isCurrentFile;
+        set => SetProperty(ref _isCurrentFile, value);
+    }
+
+    public string? LastError
+    {
+        get => _lastError;
+        set => SetProperty(ref _lastError, value);
+    }
 
     public string KindLabel => GetKind();
 
     public string SizeLabel => FormatSize(SizeBytes);
+
+    public string LastModifiedLabel => LastModifiedUtc.HasValue
+        ? LastModifiedUtc.Value.ToLocalTime().ToString("dd.MM.yyyy HH:mm")
+        : "—";
+
+    public string StatusLabel => ProcessingState switch
+    {
+        FileProcessingState.Pending => "В очереди",
+        FileProcessingState.Processing => "Обработка",
+        FileProcessingState.NoMatch => "Совпадений нет",
+        FileProcessingState.Match => string.IsNullOrWhiteSpace(WordsFound) ? "Найдено" : WordsFound,
+        FileProcessingState.Skipped => "Пропущен",
+        FileProcessingState.Error => string.IsNullOrWhiteSpace(LastError) ? "Ошибка" : LastError,
+        FileProcessingState.Timeout => "Таймаут",
+        _ => "—"
+    };
 
     private string GetKind()
     {

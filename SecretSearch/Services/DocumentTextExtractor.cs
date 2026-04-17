@@ -1,4 +1,5 @@
 using System.Collections;
+using System.Linq;
 using System.IO;
 using System.IO.Compression;
 using System.Collections.Concurrent;
@@ -326,7 +327,107 @@ public static class DocumentTextExtractor
                 pageIndex++;
             }
             fullText = sb.ToString();
-            return fullText.Length > 0;
+            if (string.IsNullOrWhiteSpace(fullText))
+                return false;
+
+            // PdfPig иногда отдаёт «кашу»; не подменяем бинарник PDF декодированием как текстом (это даёт иероглифы).
+            if (LooksLikeGarbageText(fullText))
+            {
+                error = "Текст из PDF извлечён некорректно (шифрование, нетипичные шрифты или повреждённый файл). Откройте документ во внешней программе.";
+                fullText = "";
+                topRegionText = "";
+                return false;
+            }
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Поиск по PDF без сборки всего текста: постранично, с ранним выходом когда все слова уже найдены.
+    /// </summary>
+    private static bool TryMatchKeywordsInPdfDocument(
+        PdfDocument doc,
+        IReadOnlyList<string> keywords,
+        out List<string> matched,
+        out bool matchInTopRegion,
+        out string? error)
+    {
+        matched = new List<string>();
+        matchInTopRegion = false;
+        error = null;
+
+        if (keywords.Count == 0)
+            return false;
+
+        var need = new HashSet<string>(
+            keywords.Where(static k => !string.IsNullOrWhiteSpace(k)).Select(static k => k.Trim()),
+            StringComparer.OrdinalIgnoreCase);
+        if (need.Count == 0)
+            return false;
+
+        var found = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var topAcc = new StringBuilder();
+        const int topAccCap = 16_000;
+        var topChars = 0;
+
+        try
+        {
+            foreach (var page in doc.GetPages())
+            {
+                var t = page.Text ?? "";
+                foreach (var key in need)
+                {
+                    if (found.Contains(key))
+                        continue;
+                    if (t.IndexOf(key, StringComparison.OrdinalIgnoreCase) >= 0)
+                        found.Add(key);
+                }
+
+                if (topChars < topAccCap && t.Length > 0)
+                {
+                    var n = Math.Min(t.Length, topAccCap - topChars);
+                    topAcc.Append(t, 0, n);
+                    topChars += n;
+                }
+
+                if (found.Count == need.Count)
+                    break;
+            }
+
+            if (found.Count == 0)
+                return false;
+
+            var seenOut = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var kw in keywords)
+            {
+                if (string.IsNullOrWhiteSpace(kw))
+                    continue;
+                var key = kw.Trim();
+                if (!found.Contains(key) || !seenOut.Add(key))
+                    continue;
+                matched.Add(key);
+            }
+
+            if (matched.Count == 0)
+                return false;
+
+            var sample = topAcc.ToString();
+            if (sample.Length > 400 && LooksLikeGarbageText(sample))
+            {
+                error = "Текст из PDF извлечён некорректно.";
+                matched = new List<string>();
+                return false;
+            }
+
+            matchInTopRegion = sample.Length > 0 &&
+                               FindMatchedKeywordsInText(GetTopSlice(sample), keywords).Count > 0;
+            return true;
         }
         catch (Exception ex)
         {
@@ -658,6 +759,20 @@ public static class DocumentTextExtractor
                 return true;
             }
 
+            if (ext == ".pdf")
+            {
+                try
+                {
+                    using var doc = PdfDocument.Open(path);
+                    return TryMatchKeywordsInPdfDocument(doc, keywords, out matched, out matchInTopRegion, out error);
+                }
+                catch (Exception ex)
+                {
+                    error = ex.Message;
+                    return false;
+                }
+            }
+
             if (!TryExtract(path, out var full, out var topRegion, out error))
                 return false;
 
@@ -666,6 +781,126 @@ public static class DocumentTextExtractor
                 return false;
 
             matchInTopRegion = FindMatchedKeywordsInText(topRegion, keywords).Count > 0;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            return false;
+        }
+    }
+
+    public static bool TryMatchKeywordsInBytes(
+        string fileName,
+        byte[] bytes,
+        IReadOnlyList<string> keywords,
+        out List<string> matched,
+        out bool matchInTopRegion,
+        out string? error)
+    {
+        matched = new List<string>();
+        matchInTopRegion = false;
+        error = null;
+
+        if (keywords.Count == 0 || bytes.Length == 0)
+            return false;
+
+        try
+        {
+            var ext = Path.GetExtension(fileName).ToLowerInvariant();
+            string full;
+            string top;
+
+            switch (ext)
+            {
+                case ".pdf":
+                    try
+                    {
+                        using var ms = new MemoryStream(bytes, writable: false);
+                        using var doc = PdfDocument.Open(ms);
+                        return TryMatchKeywordsInPdfDocument(doc, keywords, out matched, out matchInTopRegion, out error);
+                    }
+                    catch
+                    {
+                        return false;
+                    }
+
+                case ".doc":
+                    full = ExtractLegacyDocText(bytes).Replace('\0', ' ');
+                    top = GetTopSlice(full);
+                    break;
+
+                case ".docx":
+                    using (var ms = new MemoryStream(bytes, writable: false))
+                    using (var docx = WordprocessingDocument.Open(ms, false))
+                    {
+                        var body = docx.MainDocumentPart?.Document?.Body;
+                        if (body == null)
+                            return false;
+
+                        var paragraphs = body
+                            .Descendants<DocumentFormat.OpenXml.Wordprocessing.Paragraph>()
+                            .Select(p => p.InnerText)
+                            .Select(s => s?.Trim() ?? string.Empty)
+                            .Where(s => s.Length > 0);
+
+                        full = string.Join("\n", paragraphs);
+                        top = GetTopSlice(full);
+                    }
+                    break;
+
+                case ".xls":
+                case ".xlsx":
+                    using (var ms = new MemoryStream(bytes, writable: false))
+                    {
+                        var workbook = WorkbookFactory.Create(ms);
+                        var sb = new StringBuilder();
+                        var topBuilder = new StringBuilder();
+                        var firstSheetChars = 0;
+                        const int topCap = 4000;
+
+                        for (var i = 0; i < workbook.NumberOfSheets; i++)
+                        {
+                            var sheet = workbook.GetSheetAt(i);
+                            if (sheet == null) continue;
+                            foreach (IRow row in sheet)
+                            {
+                                if (row == null) continue;
+                                var last = row.LastCellNum;
+                                for (var c = 0; c < last; c++)
+                                {
+                                    var cell = row.GetCell(c);
+                                    if (cell == null) continue;
+                                    var text = CellToString(cell);
+                                    if (text.Length == 0) continue;
+                                    sb.Append(text).Append(' ');
+
+                                    if (i == 0 && firstSheetChars < topCap)
+                                    {
+                                        firstSheetChars += text.Length + 1;
+                                        if (firstSheetChars <= topCap)
+                                            topBuilder.Append(text).Append(' ');
+                                    }
+                                }
+
+                                sb.AppendLine();
+                            }
+                        }
+
+                        full = sb.ToString();
+                        top = topBuilder.Length > 0 ? topBuilder.ToString().Trim() : GetTopSlice(full);
+                    }
+                    break;
+
+                default:
+                    return false;
+            }
+
+            matched = FindMatchedKeywordsInText(full, keywords);
+            if (matched.Count == 0)
+                return false;
+
+            matchInTopRegion = FindMatchedKeywordsInText(top, keywords).Count > 0;
             return true;
         }
         catch (Exception ex)
